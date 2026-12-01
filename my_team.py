@@ -33,7 +33,7 @@ def create_team(first_index, second_index, is_red,
 ##########
 
 # Time we allow ourselves per move. The game warns at 1 s and forfeits at 3 s.
-MOVE_BUDGET = 0.65
+MOVE_BUDGET = 0.30
 # Margin kept for work done after the search (picking the action, bookkeeping)
 SAFETY_MARGIN = 0.05
 SLOW_MOVE = 0.85      # a move slower than this shrinks the budget...
@@ -42,7 +42,7 @@ MIN_BUDGET = 0.25     # ...down to this at most
 ATTACK = 'attack'
 DEFEND = 'defend'
 
-# Reflex policy (features and weights taken from the partner's reflex agent)
+# Reflex policy
 REFLEX_CARRY = 5      # food carried before heading home
 DANGER_RANGE = 5      # a visible ghost this close (maze steps) puts the attacker in danger
 SCARED_SAFE = 2       # ghosts scared for longer than this are harmless to the reflex policy
@@ -98,7 +98,7 @@ class EnemyTracker:
         # Team decisions, shared by both agents
         self.defender = None
 
-    # ---------------------------------------------------------------- helpers
+    # helpers
 
     def on_our_side(self, pos):
         return (pos[0] < self.mid_x) == self.red
@@ -115,7 +115,7 @@ class EnemyTracker:
                 new[n] = new.get(n, 0.0) + share
         self.beliefs[i] = new
 
-    # ---------------------------------------------------------------- update
+    # update
 
     def update(self, agent, game_state):
         my_index = agent.index
@@ -191,7 +191,7 @@ class EnemyTracker:
 
         self.last_timeleft = timeleft
 
-    # ---------------------------------------------------------------- queries
+    # queries
 
     def most_likely(self, i):
         return max(self.beliefs[i].items(), key=lambda kv: kv[1])[0]
@@ -286,7 +286,7 @@ class LookaheadAgent(CaptureAgent):
         self.leaf_eval = None
         self.last_depth = 0
 
-    # ------------------------------------------------------------------ setup
+    # setup
 
     def register_initial_state(self, game_state):
         CaptureAgent.register_initial_state(self, game_state)
@@ -357,7 +357,7 @@ class LookaheadAgent(CaptureAgent):
         d = self.tracker.home_dist.get((a, b))
         return d if d is not None else self.get_maze_distance(a, b)
 
-    # ------------------------------------------------------------- main loop
+    # main loop
 
     def choose_action(self, game_state):
         start_time = time.time()
@@ -390,7 +390,7 @@ class LookaheadAgent(CaptureAgent):
             return Directions.STOP
         return random.choice(moves)
 
-    # ------------------------------------------------------------- team roles
+    # team roles
 
     def assign_roles(self, game_state):
         """
@@ -443,7 +443,7 @@ class LookaheadAgent(CaptureAgent):
         self.role = roles[self.index]
         self.both_attack = all(r == ATTACK for r in roles.values())
 
-    # ------------------------------------------------------ per-turn planning
+    # per-turn planning
 
     def opponent_estimate(self, game_state, i):
         """Exact position if visible, otherwise the most likely cell."""
@@ -522,7 +522,7 @@ class LookaheadAgent(CaptureAgent):
             return self.border[len(self.border) // 2]
         return min(self.border, key=lambda b: sum(self.get_maze_distance(b, f) for f in food))
 
-    # ---------------------------------------------------------- action choice
+    # action choice
 
     def pick_action(self, game_state, actions):
         if self.role == ATTACK:
@@ -569,7 +569,7 @@ class LookaheadAgent(CaptureAgent):
                 return action
         return self.best_reflex(game_state, actions, self.defense_features, DEFENSE_WEIGHTS)
 
-    # ----------------------------------------------------------- reflex policy
+    # reflex policy
 
     def best_reflex(self, game_state, actions, features_fn, weights):
         values = [self.reflex_value(game_state, a, features_fn, weights) for a in actions]
@@ -661,7 +661,7 @@ class LookaheadAgent(CaptureAgent):
             features['target_distance'] = self.home_distance(my_pos, self.defend_target)
         return features
 
-    # ------------------------------------------------------------------ search
+    # search
 
     def shield(self, game_state, actions, threats):
         """
@@ -762,7 +762,7 @@ class LookaheadAgent(CaptureAgent):
         """We are back at our start without having been near it: we were eaten."""
         return state.get_agent_position(self.index) == self.start and self.root_dist_start > 2
 
-    # -------------------------------------------------------------- evaluation
+    # evaluation
 
     def on_our_side(self, pos):
         return (pos[0] < self.mid_x) == self.red
@@ -820,7 +820,7 @@ class LookaheadAgent(CaptureAgent):
         return value
 
 
-# Weights of the reflex policy (from the partner's reflex agent)
+# Weights of the reflex policy
 ATTACK_WEIGHTS = {'score': 100, 'food_left': -100, 'dist_food': -2,
                   'ghost_adjacent': -1000, 'ghost_near': -10,
                   'capsules_left': -200, 'dist_capsule': -3,
