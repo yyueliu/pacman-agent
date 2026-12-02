@@ -43,9 +43,15 @@ ATTACK = 'attack'
 DEFEND = 'defend'
 
 # Reflex policy
-REFLEX_CARRY = 5      # food carried before heading home
+FAR_FOOD = 5          # with food, go home if the nearest food is this much farther than home (and twice as far)
 DANGER_RANGE = 5      # a visible ghost this close (maze steps) puts the attacker in danger
 SCARED_SAFE = 2       # ghosts scared for longer than this are harmless to the reflex policy
+TARGET_CHOICES = 3    # the food target chosen from our side is sampled among this many best ones
+CLUSTER_RADIUS = 3    # other food this close (maze steps) to a food makes it a cluster
+GHOST_CAP = 10        # being farther than this from every ghost does not make a food more attractive
+STUCK_PERIOD = 6      # longest cycle of positions detected as being stuck
+DETOUR_MOVES = 10     # moves we commit to a detour once stuck
+DETOUR_MIN = 6        # a detour goes at least this far (maze steps) from where we got stuck
 
 # Search
 DEAD = -1000000
@@ -278,6 +284,12 @@ class LookaheadAgent(CaptureAgent):
         self.returning = False
         self.in_danger = False
         self.traps = {}
+        self.safe_food = set()    # food we may go for this turn (pocket rule)
+        self.target_food = None   # food chosen from our side, kept until eaten or unsafe
+        self.escape = None        # exit of the pocket we are leaving, if any
+        self.history = []         # our last positions while attacking
+        self.detour = None        # cell we committed to after getting stuck
+        self.detour_left = 0
         self.both_attack = False
         self.mid_y = 0
         # Search bookkeeping
@@ -287,6 +299,10 @@ class LookaheadAgent(CaptureAgent):
         self.last_depth = 0
 
     # setup
+
+    def observation_function(self, game_state):
+        # Return the real state instead of the partial observation
+        return game_state
 
     def register_initial_state(self, game_state):
         CaptureAgent.register_initial_state(self, game_state)
@@ -454,6 +470,14 @@ class LookaheadAgent(CaptureAgent):
         """Per-turn decisions that do not depend on the action being scored."""
         my_pos = game_state.get_agent_position(self.index)
         self.root_dist_start = self.get_maze_distance(my_pos, self.start)
+        if my_pos == self.start:
+            self.target_food = None   # just (re)spawned
+        if my_pos == self.start or self.role != ATTACK:
+            self.history = []
+            self.detour = None
+        if self.role == ATTACK:
+            self.history.append(my_pos)
+            del self.history[:-3 * STUCK_PERIOD]
         if self.role == ATTACK:
             self.plan_attack(game_state)
         else:
@@ -469,8 +493,37 @@ class LookaheadAgent(CaptureAgent):
                 ghosts.append(pos)
         return ghosts
 
+    def ghost_estimates(self, game_state):
+        """(position, scared timer) of every enemy ghost; the tracker's most likely cell if unseen."""
+        ghosts = []
+        for i in self.get_opponents(game_state):
+            st = game_state.get_agent_state(i)
+            if not st.is_pacman:
+                ghosts.append((self.opponent_estimate(game_state, i), st.scared_timer))
+        return ghosts
+
+    def steps_to_exit(self, ghost, ex):
+        """Steps a ghost needs to close a pocket exit; scared time counts as extra steps."""
+        pos, scared = ghost
+        if pos in self.traps and self.traps[pos][0] == ex:
+            return scared  # already inside the same pocket: only its scared time helps
+        return self.get_maze_distance(pos, ex) + scared
+
+    def safe_to_enter(self, cell, ghosts, capsule_exits):
+        """Pocket rule: go in only if every ghost needs 2 * depth + 1 steps to close the exit."""
+        if cell not in self.traps:
+            return True
+        ex, depth = self.traps[cell]
+        if ex in capsule_exits:
+            return True  # a capsule inside the pocket gets us out of trouble
+        return all(self.steps_to_exit(g, ex) >= 2 * depth + 1 for g in ghosts)
+
     def plan_attack(self, game_state):
-        """Mode of the reflex attacker: whether to go home and where to cross."""
+        """
+        Mode of the reflex attacker for this turn: which food is safe, which
+        one to go for, whether to leave a pocket, go home or take a detour,
+        and where to cross.
+        """
         my_state = game_state.get_agent_state(self.index)
         my_pos = my_state.get_position()
         carrying = my_state.num_carrying
@@ -480,12 +533,51 @@ class LookaheadAgent(CaptureAgent):
         ghosts = self.dangerous_ghosts(game_state)
         self.in_danger = any(self.get_maze_distance(my_pos, g) <= DANGER_RANGE for g in ghosts)
 
-        # Go home with enough food, when food is almost gone, when time is
-        # running out, or when a ghost is close and we would lose what we carry
-        self.returning = (carrying >= REFLEX_CARRY
-                          or food_left <= 2
-                          or (carrying > 0 and moves_left <= self.dist_home[my_pos] + 5)
-                          or (carrying > 0 and self.in_danger))
+        # Food in a pocket is only worth it if no ghost can close the exit in time
+        estimates = self.ghost_estimates(game_state)
+        capsule_exits = set(self.traps[c][0] for c in self.get_capsules(game_state) if c in self.traps)
+        goal = self.food_goal(self.get_food(game_state).as_list())
+        self.safe_food = set(f for f in goal if self.safe_to_enter(f, estimates, capsule_exits))
+        no_safe_food = len(self.safe_food) == 0
+        if no_safe_food:
+            self.safe_food = set(goal)  # leave it to the shield
+
+        # Already in a pocket: get out as soon as a ghost can close it
+        self.escape = None
+        if my_state.is_pacman and my_pos in self.traps:
+            ex, depth = self.traps[my_pos]
+            if ex not in capsule_exits and any(self.steps_to_exit(g, ex) <= depth + 2 for g in estimates):
+                self.escape = ex
+
+        # Go home when food is almost gone, when time is running out, when a
+        # ghost is close and we would lose what we carry, or when home is much
+        # closer than the next food. No limit on what we carry: every trip
+        # pays the walk across the border, so fewer, longer trips bank more.
+        home = self.dist_home[my_pos]
+        nearest = min((self.get_maze_distance(my_pos, f) for f in self.safe_food), default=0)
+        far_food = nearest >= max(2 * home, home + FAR_FOOD)
+        self.returning = (food_left <= 2
+                          or (carrying > 0 and moves_left <= home + 5)
+                          or (carrying > 0 and self.in_danger)
+                          or (carrying > 0 and (far_food or no_safe_food)))
+
+        # From our side, choose which food to go for; keep it until eaten or unsafe
+        if self.target_food not in self.safe_food:
+            self.target_food = None
+        if not my_state.is_pacman and self.target_food is None:
+            self.target_food = self.choose_target(my_pos, estimates)
+
+        # Going round in circles (a ghost waiting for us, usually): commit to a detour
+        if self.detour is not None:
+            self.detour_left -= 1
+            if self.detour_left <= 0 or my_pos == self.detour:
+                self.detour = None
+        if self.detour is None and self.is_stuck():
+            self.detour = self.pick_detour(my_pos, my_state.is_pacman, estimates)
+            self.detour_left = DETOUR_MOVES
+            self.history = []
+            if my_state.is_pacman and not self.returning:
+                self.target_food = self.detour
 
         # If a ghost guards the way in, head for the crossing farthest from it
         if my_state.is_pacman:
@@ -493,6 +585,50 @@ class LookaheadAgent(CaptureAgent):
         elif self.in_danger:
             self.entry = max(self.entries,
                              key=lambda e: min(self.get_maze_distance(e, g) for g in ghosts))
+
+    def choose_target(self, my_pos, ghosts):
+        """
+        Food to go for from our side: in a cluster, far from the ghosts and not
+        deep in a pocket. Sampled among the best few so we are less predictable.
+        """
+        food = list(self.safe_food)
+        if len(food) == 0:
+            return None
+        live = [g[0] for g in ghosts if g[1] <= SCARED_SAFE]
+
+        def score(f):
+            cluster = sum(1 for g in food if g != f and self.get_maze_distance(f, g) <= CLUSTER_RADIUS)
+            ghost = min([GHOST_CAP] + [self.get_maze_distance(f, g) for g in live])
+            depth = self.traps[f][1] if f in self.traps else 0
+            return cluster + 3 * ghost - 2 * depth - 0.5 * self.get_maze_distance(my_pos, f)
+        food.sort(key=score, reverse=True)
+        return random.choice(food[:TARGET_CHOICES])
+
+    def is_stuck(self):
+        """Our last positions repeat with a period of 2 to STUCK_PERIOD moves."""
+        h = self.history
+        for p in range(2, STUCK_PERIOD + 1):
+            n = p + 2
+            if len(h) >= n + p and all(h[-i] == h[-i - p] for i in range(1, n + 1)):
+                return True
+        return False
+
+    def pick_detour(self, my_pos, is_pacman, ghosts):
+        """
+        A distant cell away from the ghosts: another crossing from our side,
+        another way home when returning, or other food when attacking.
+        """
+        if not is_pacman:
+            cells = self.entries
+        elif self.returning:
+            cells = self.border
+        else:
+            cells = list(self.safe_food)
+        far = [c for c in cells if self.get_maze_distance(my_pos, c) >= DETOUR_MIN] or cells
+        if len(far) == 0:
+            return None
+        live = [g[0] for g in ghosts if g[1] <= SCARED_SAFE]
+        return max(far, key=lambda c: min([GHOST_CAP] + [self.get_maze_distance(c, g) for g in live]))
 
     def plan_defense(self, game_state):
         my_pos = game_state.get_agent_position(self.index)
@@ -607,10 +743,18 @@ class LookaheadAgent(CaptureAgent):
 
         features['score'] = self.get_score(game_state)
         features['food_left'] = len(food)
-        goal = self.food_goal(food)
-        if len(goal) > 0:
-            features['dist_food'] = min(self.get_maze_distance(my_pos, f) for f in goal)
+        # Our chosen target while it lasts, then the nearest safe food
+        if self.target_food is not None and self.target_food in food:
+            features['dist_food'] = self.get_maze_distance(my_pos, self.target_food)
+        else:
+            goal = [f for f in food if f in self.safe_food] or self.food_goal(food)
+            if len(goal) > 0:
+                features['dist_food'] = min(self.get_maze_distance(my_pos, f) for f in goal)
         features['dist_home'] = self.dist_home[my_pos]
+        if self.escape is not None:
+            features['dist_escape'] = self.get_maze_distance(my_pos, self.escape)
+        if self.detour is not None:
+            features['dist_detour'] = self.get_maze_distance(my_pos, self.detour)
 
         # Stay away from ghosts that can eat us
         if my_state.is_pacman:
@@ -633,6 +777,8 @@ class LookaheadAgent(CaptureAgent):
 
     def attack_weights(self):
         # The mode is fixed for the whole turn, so all actions use the same weights
+        if self.escape is not None:
+            return ESCAPE_WEIGHTS
         if self.returning:
             return RETURN_WEIGHTS
         return ATTACK_WEIGHTS
@@ -824,9 +970,12 @@ class LookaheadAgent(CaptureAgent):
 ATTACK_WEIGHTS = {'score': 100, 'food_left': -100, 'dist_food': -2,
                   'ghost_adjacent': -1000, 'ghost_near': -10,
                   'capsules_left': -200, 'dist_capsule': -3,
-                  'dist_entry': -5}
+                  'dist_entry': -5, 'dist_detour': -20}
 RETURN_WEIGHTS = {'score': 100, 'food_left': -20, 'dist_home': -10,
                   'ghost_adjacent': -1000, 'ghost_near': -20, 'capsules_left': -200,
-                  'dist_entry': -5}
+                  'dist_entry': -5, 'dist_detour': -20}
+# Leaving a pocket before a ghost closes it: only the way out matters
+ESCAPE_WEIGHTS = {'score': 100, 'dist_escape': -20,
+                  'ghost_adjacent': -1000, 'ghost_near': -20, 'capsules_left': -200}
 DEFENSE_WEIGHTS = {'on_defense': 100, 'num_invaders': -1000, 'invader_distance': -10,
                    'scared_gap': -10, 'target_distance': -5}
