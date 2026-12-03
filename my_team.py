@@ -309,10 +309,6 @@ class LookaheadAgent(CaptureAgent):
 
     # setup
 
-    def observation_function(self, game_state):
-        # Return the real state instead of the partial observation
-        return game_state
-
     def register_initial_state(self, game_state):
         CaptureAgent.register_initial_state(self, game_state)
         self.start = game_state.get_agent_position(self.index)
