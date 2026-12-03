@@ -51,6 +51,12 @@ CLUSTER_RADIUS = 3    # other food this close (maze steps) to a food makes it a 
 GHOST_CAP = 10        # being farther than this from every ghost does not make a food more attractive
 STUCK_PERIOD = 6      # longest cycle of positions detected as being stuck
 DETOUR_MOVES = 10     # moves we commit to a detour once stuck
+EARLY_MOVES = 100     # the first moves of the game, when a capsule pays the most
+CAPSULE_DETOUR = 10   # extra steps we accept to start a raid with a capsule
+CAPSULE_KEEP = 400    # defence search: value of each capsule we still have
+CAPSULE_THREAT = 20   # invaders this close (maze steps) to our capsule are watched...
+GUARD_MARGIN = 2      # ...and we hold its way in when our lead over them drops to this
+SCARED_ATTACK = 15    # scared longer than this with an invader at home: both attack
 DETOUR_MIN = 6        # a detour goes at least this far (maze steps) from where we got stuck
 
 # Search
@@ -290,6 +296,9 @@ class LookaheadAgent(CaptureAgent):
         self.history = []         # our last positions while attacking
         self.detour = None        # cell we committed to after getting stuck
         self.detour_left = 0
+        self.cap_guard = None       # cell that blocks an invader's way to our capsule
+        self.capsule_target = None  # capsule we go for at the start of a raid
+        self.total_moves = 0
         self.both_attack = False
         self.mid_y = 0
         # Search bookkeeping
@@ -307,6 +316,7 @@ class LookaheadAgent(CaptureAgent):
     def register_initial_state(self, game_state):
         CaptureAgent.register_initial_state(self, game_state)
         self.start = game_state.get_agent_position(self.index)
+        self.total_moves = game_state.data.timeleft // 4
 
         walls = game_state.get_walls()
         self.mid_x = walls.width // 2
@@ -421,8 +431,12 @@ class LookaheadAgent(CaptureAgent):
         moves_left = game_state.data.timeleft // 4
         invaders = [i for i in self.get_opponents(game_state) if game_state.get_agent_state(i).is_pacman]
 
+        scared = min(game_state.get_agent_state(a).scared_timer for a in team)
+
         if score > 0 and moves_left <= 100:
             n_defenders = 2          # protect the lead
+        elif len(invaders) >= 1 and scared > SCARED_ATTACK:
+            n_defenders = 0          # scared, we cannot stop them: attack meanwhile
         elif len(invaders) == 2 and score >= 0:
             n_defenders = 2
         elif len(invaders) >= 1:
@@ -559,13 +573,25 @@ class LookaheadAgent(CaptureAgent):
         self.returning = (food_left <= 2
                           or (carrying > 0 and moves_left <= home + 5)
                           or (carrying > 0 and self.in_danger)
-                          or (carrying > 0 and (far_food or no_safe_food)))
+                          or (carrying > 0 and ((far_food and self.capsule_target is None) or no_safe_food)))
 
         # From our side, choose which food to go for; keep it until eaten or unsafe
         if self.target_food not in self.safe_food:
             self.target_food = None
         if not my_state.is_pacman and self.target_food is None:
             self.target_food = self.choose_target(my_pos, estimates)
+
+        # Early in the game, start the raid with a capsule if it is not much of a detour
+        capsules = self.get_capsules(game_state)
+        if self.capsule_target not in capsules:
+            self.capsule_target = None
+        early = moves_left > self.total_moves - EARLY_MOVES
+        if (early and self.capsule_target is None and not my_state.is_pacman
+                and len(capsules) > 0 and not self.returning):
+            c = min(capsules, key=lambda c: self.get_maze_distance(my_pos, c))
+            plan = self.get_maze_distance(my_pos, self.target_food) if self.target_food is not None else 0
+            if self.get_maze_distance(my_pos, c) <= plan + CAPSULE_DETOUR:
+                self.capsule_target = c
 
         # Going round in circles (a ghost waiting for us, usually): commit to a detour
         if self.detour is not None:
@@ -650,6 +676,46 @@ class LookaheadAgent(CaptureAgent):
                 self.defend_target = pos
         else:
             self.defend_target = self.patrol_point(game_state)
+
+        # An invader close to one of our capsules: block its way there first
+        self.cap_guard = None
+        if len(invaders) > 0 and game_state.get_agent_state(self.index).scared_timer == 0:
+            self.cap_guard = self.capsule_guard(game_state, my_pos, invaders)
+            if self.cap_guard is not None:
+                self.defend_target = self.cap_guard
+
+    def capsule_guard(self, game_state, my_pos, invaders):
+        """
+        Cell to hold so that an invader cannot reach one of our capsules, or
+        None while chasing is safe. The blocking cell is the pocket exit when
+        the capsule is in a dead end, else the capsule's neighbour on the
+        invader's shortest way; never the capsule itself (an invader stepping
+        onto it eats it first and then eats us, scared). Our lead is how many
+        moves earlier than the invader we reach that cell (we move first):
+        above GUARD_MARGIN we may keep chasing, below 0 we are too late.
+        Of the threatened capsules, the one the invader is closest to.
+        """
+        walls = game_state.get_walls()
+        best = None
+        for c in self.get_capsules_you_are_defending(game_state):
+            for i in invaders:
+                p = self.opponent_estimate(game_state, i)
+                d_cap = self.get_maze_distance(p, c)
+                if d_cap > CAPSULE_THREAT or (best is not None and d_cap >= best[0]):
+                    continue
+                if c in self.traps and self.traps.get(p, (None, 0))[0] != self.traps[c][0]:
+                    cells = [self.traps[c][0]]  # every way in goes through the exit
+                else:
+                    x, y = c
+                    cells = [n for n in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1))
+                             if not walls[n[0]][n[1]] and self.get_maze_distance(p, n) == d_cap - 1]
+                leads = [(self.get_maze_distance(p, n) - self.home_distance(my_pos, n), n) for n in cells]
+                leads = [(lead, n) for lead, n in leads if lead >= 0]
+                if len(leads) > 0:
+                    lead, n = max(leads)
+                    if lead <= GUARD_MARGIN:
+                        best = (d_cap, n)
+        return best[1] if best is not None else None
 
     def patrol_point(self, game_state):
         """Border cell closest overall to the food we defend."""
@@ -755,6 +821,8 @@ class LookaheadAgent(CaptureAgent):
             features['dist_escape'] = self.get_maze_distance(my_pos, self.escape)
         if self.detour is not None:
             features['dist_detour'] = self.get_maze_distance(my_pos, self.detour)
+        if self.capsule_target is not None and self.capsule_target in self.get_capsules(game_state):
+            features['dist_capsule_target'] = self.get_maze_distance(my_pos, self.capsule_target)
 
         # Stay away from ghosts that can eat us
         if my_state.is_pacman:
@@ -800,6 +868,8 @@ class LookaheadAgent(CaptureAgent):
             if my_state.scared_timer > 0:
                 # While scared we cannot eat them, so keep 3 steps away
                 features['scared_gap'] = abs(d - 3)
+            elif self.cap_guard is not None:
+                features['guard_distance'] = self.home_distance(my_pos, self.cap_guard)
             else:
                 features['invader_distance'] = d
         elif self.defend_target is not None:
@@ -959,10 +1029,14 @@ class LookaheadAgent(CaptureAgent):
                 value -= 30 * abs(d - 3)
                 if d <= 2:
                     value -= 500
+            elif self.cap_guard is not None:
+                value -= 40 * self.home_distance(my_pos, self.cap_guard)
             else:
                 value -= 30 * d
-        if self.defend_target is not None:
+        if self.defend_target is not None and self.cap_guard is None:
             value -= 10 * self.home_distance(my_pos, self.defend_target)
+        # Losing a capsule leaves us scared for 40 moves
+        value += CAPSULE_KEEP * len(self.get_capsules_you_are_defending(game_state))
         return value
 
 
@@ -970,7 +1044,8 @@ class LookaheadAgent(CaptureAgent):
 ATTACK_WEIGHTS = {'score': 100, 'food_left': -100, 'dist_food': -2,
                   'ghost_adjacent': -1000, 'ghost_near': -10,
                   'capsules_left': -200, 'dist_capsule': -3,
-                  'dist_entry': -5, 'dist_detour': -20}
+                  'dist_entry': -5, 'dist_detour': -20,
+                  'dist_capsule_target': -5}
 RETURN_WEIGHTS = {'score': 100, 'food_left': -20, 'dist_home': -10,
                   'ghost_adjacent': -1000, 'ghost_near': -20, 'capsules_left': -200,
                   'dist_entry': -5, 'dist_detour': -20}
@@ -978,4 +1053,5 @@ RETURN_WEIGHTS = {'score': 100, 'food_left': -20, 'dist_home': -10,
 ESCAPE_WEIGHTS = {'score': 100, 'dist_escape': -20,
                   'ghost_adjacent': -1000, 'ghost_near': -20, 'capsules_left': -200}
 DEFENSE_WEIGHTS = {'on_defense': 100, 'num_invaders': -1000, 'invader_distance': -10,
-                   'scared_gap': -10, 'target_distance': -5}
+                   'scared_gap': -10, 'target_distance': -5,
+                   'guard_distance': -20}
